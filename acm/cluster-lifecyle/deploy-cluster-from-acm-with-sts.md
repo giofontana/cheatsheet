@@ -77,11 +77,40 @@ mkdir cco-output
 `ccoctl` creates only the IAM roles, trusted by an OIDC provider that already exists in the AWS account. You need:
 
 - The ARN of the existing IAM OIDC provider.
-- The **private** signing key whose public key is published by that OIDC provider (for example, `tls/bound-service-account-signing-key.key` from the `ccoctl` output that created it). The new cluster signs its service account tokens with this key, so it must match.
+- The **private** signing key whose public key is published by that OIDC provider (for example, `tls/bound-service-account-signing-key.key` from the `ccoctl` output that created it). The new cluster signs its service account tokens with this key, so it must match. AWS only stores the public key (in the bucket's `keys.json`), so the private key can't be recovered from AWS.
+
+To find the OIDC provider ARN, use one of these methods.
+
+**From the AWS account.** List the OIDC providers with their issuer URLs:
+
+```bash
+for ARN in $(aws iam list-open-id-connect-providers --query 'OpenIDConnectProviderList[].Arn' --output text); do
+  echo "$ARN -> $(aws iam get-open-id-connect-provider --open-id-connect-provider-arn $ARN --query Url --output text)"
+done
+```
+
+If `ccoctl create-all` created the provider, its URL is a CloudFront domain (`xxxx.cloudfront.net`) when `--create-private-s3-bucket` was used. Otherwise it is `<name>-oidc.s3.<region>.amazonaws.com`.
+
+**From a cluster that already uses the OIDC provider.** Log in to that cluster and build the ARN from its issuer:
+
+```bash
+ISSUER=$(oc get authentication cluster -o jsonpath='{.spec.serviceAccountIssuer}' | sed 's|^https://||')
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+echo arn:aws:iam::${ACCOUNT_ID}:oidc-provider/${ISSUER}
+```
+
+Confirm that the provider exists:
+
+```bash
+aws iam get-open-id-connect-provider --open-id-connect-provider-arn <oidc-provider-arn>
+```
 
 > **Warning:** All clusters that use the same OIDC provider and signing key trust each other's service account tokens (see the warning at the top of this step).
 
 ```bash
+CLUSTER_NAME=ocp2
+CCO_NAME=ocp2
+AWS_REGION=us-east-2
 OIDC_PROVIDER_ARN=arn:aws:iam::<account-id>:oidc-provider/<issuer-host>/<path>  # Existing OIDC provider
 SIGNING_KEY=/path/to/bound-service-account-signing-key.key                      # Its private signing key
 
