@@ -5,7 +5,7 @@ This procedure deploys an OpenShift cluster on AWS from Red Hat ACM using AWS Se
 
 Overview:
 
-1. Create the IAM roles, OIDC provider and manifests with `ccoctl`.
+1. Create the IAM roles and manifests with `ccoctl`, either with a new OIDC provider (`create-all`) or with an existing one (`create-iam-roles`).
 2. Turn the `ccoctl` output into two secrets for the ACM hub.
 3. Add the STS settings and secrets to the cluster YAML in the ACM wizard, then create the cluster.
 
@@ -14,7 +14,7 @@ Overview:
 - A Linux host (or container) to run `ccoctl`. `ccoctl` is only shipped as a Linux binary.
 - `oc` and `openshift-install` for the **same OpenShift version** you will select in the ACM wizard.
 - A pull secret (`pull-secret.json`) to extract content from the release image.
-- AWS credentials for `ccoctl` with permissions to create IAM roles, an IAM OIDC provider, S3 buckets and CloudFront distributions (`--create-private-s3-bucket` uses CloudFront).
+- AWS credentials for `ccoctl` with permissions to create IAM roles. Option A also needs permissions to create an IAM OIDC provider, S3 buckets and CloudFront distributions (`--create-private-s3-bucket` uses CloudFront).
 - An AWS credential configured in ACM. The installer still uses it to create the cluster infrastructure; STS only applies to cluster components after installation.
 
 ## Variables
@@ -43,7 +43,7 @@ chmod +x ccoctl
 
 1.2. Prepare an `install-config.yaml`. It is only used to filter which credential requests apply, and nothing is created from it. It must use platform `aws`, the same region (`${AWS_REGION}`) and the same capabilities as the cluster you will create in ACM.
 
-1.3. Extract the credential requests and run `ccoctl`:
+1.3. Extract the credential requests:
 
 ```bash
 mkdir creds-reqs
@@ -54,7 +54,15 @@ oc adm release extract \
   --included \
   --install-config=./install-config.yaml \
   --to=./creds-reqs
+```
 
+1.4. Run `ccoctl` with **one** of the following options.
+
+### Option A: Create a New OIDC Provider and IAM Roles (`create-all`)
+
+`ccoctl` creates the signing key pair, the S3 bucket (served through CloudFront), the IAM OIDC provider and the IAM roles, and writes all manifests:
+
+```bash
 mkdir cco-output
 ./ccoctl aws create-all \
   --name=${CCO_NAME} \
@@ -62,6 +70,48 @@ mkdir cco-output
   --credentials-requests-dir=./creds-reqs \
   --output-dir=./cco-output \
   --create-private-s3-bucket
+```
+
+### Option B: Reuse an Existing OIDC Provider (`create-iam-roles`)
+
+`ccoctl` creates only the IAM roles, trusted by an OIDC provider that already exists in the AWS account. You need:
+
+- The ARN of the existing IAM OIDC provider.
+- The **private** signing key whose public key is published by that OIDC provider (for example, `tls/bound-service-account-signing-key.key` from the `ccoctl` output that created it). The new cluster signs its service account tokens with this key, so it must match.
+
+> **Warning:** All clusters that use the same OIDC provider and signing key trust each other's service account tokens (see the warning at the top of this step).
+
+```bash
+OIDC_PROVIDER_ARN=arn:aws:iam::<account-id>:oidc-provider/<issuer-host>/<path>  # Existing OIDC provider
+SIGNING_KEY=/path/to/bound-service-account-signing-key.key                      # Its private signing key
+
+mkdir -p cco-output/tls
+./ccoctl aws create-iam-roles \
+  --name=${CCO_NAME} \
+  --region=${AWS_REGION} \
+  --credentials-requests-dir=./creds-reqs \
+  --identity-provider-arn=${OIDC_PROVIDER_ARN} \
+  --output-dir=./cco-output
+
+# Copy the signing key where step 2 expects it
+cp ${SIGNING_KEY} cco-output/tls/bound-service-account-signing-key.key
+```
+
+`create-iam-roles` does not write the `Authentication` manifest (`create-all` does). Create it with the issuer URL of the existing OIDC provider:
+
+```bash
+ISSUER_URL=https://$(aws iam get-open-id-connect-provider \
+  --open-id-connect-provider-arn ${OIDC_PROVIDER_ARN} \
+  --query Url --output text)
+
+cat > cco-output/manifests/cluster-authentication-02-config.yaml <<EOF
+apiVersion: config.openshift.io/v1
+kind: Authentication
+metadata:
+  name: cluster
+spec:
+  serviceAccountIssuer: ${ISSUER_URL}
+EOF
 ```
 
 ## 2. Generate the Secrets for RH ACM
@@ -157,8 +207,23 @@ oc get authentication cluster -o jsonpath='{.spec.serviceAccountIssuer}{"\n"}' #
 
 ## 5. Clean Up After Destroying the Cluster
 
-Destroying the cluster from ACM does **not** remove the AWS resources created by `ccoctl`. After the cluster is destroyed, remove them:
+Destroying the cluster from ACM does **not** remove the AWS resources created by `ccoctl`. After the cluster is destroyed, remove them.
+
+**Option A** (`create-all`): delete the IAM roles, OIDC provider and S3 bucket:
 
 ```bash
 ccoctl aws delete --name=${CCO_NAME} --region=${AWS_REGION}
 ```
+
+**Option B** (`create-iam-roles`): delete **only** the IAM roles. Do not run `ccoctl aws delete`, because it also tries to delete the OIDC provider and S3 bucket that other clusters may still use:
+
+```bash
+for ROLE in $(aws iam list-roles --query "Roles[?starts_with(RoleName, '${CCO_NAME}-')].RoleName" --output text); do
+  for POLICY in $(aws iam list-role-policies --role-name $ROLE --query 'PolicyNames' --output text); do
+    aws iam delete-role-policy --role-name $ROLE --policy-name $POLICY
+  done
+  aws iam delete-role --role-name $ROLE
+done
+```
+
+> **Note:** Check the list of roles before deleting them: the `${CCO_NAME}-` prefix must not match roles that belong to other clusters.
