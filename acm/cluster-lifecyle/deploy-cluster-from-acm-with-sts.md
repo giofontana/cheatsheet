@@ -77,7 +77,28 @@ mkdir cco-output
 `ccoctl` creates only the IAM roles, trusted by an OIDC provider that already exists in the AWS account. You need:
 
 - The ARN of the existing IAM OIDC provider.
-- The **private** signing key whose public key is published by that OIDC provider (for example, `tls/bound-service-account-signing-key.key` from the `ccoctl` output that created it). The new cluster signs its service account tokens with this key, so it must match. AWS only stores the public key (in the bucket's `keys.json`), so the private key can't be recovered from AWS.
+- The **private** signing key whose public key is published by that OIDC provider (for example, `tls/bound-service-account-signing-key.key` from the `ccoctl` output that created it). The new cluster signs its service account tokens with this key, so it must match. AWS only stores the public key (in the bucket's `keys.json`), so the private key can't be recovered from AWS. It can, however, be extracted from any running cluster that uses it (see below).
+
+If you no longer have the private signing key, extract it from a cluster that uses the same OIDC provider. Log in to that cluster as cluster-admin:
+
+```bash
+oc get secret bound-service-account-signing-key \
+  -n openshift-kube-apiserver \
+  -o jsonpath='{.data.service-account\.key}' | base64 -d > bound-service-account-signing-key.key
+```
+
+Confirm that the key is one the OIDC provider publishes. The `kid` of a token issued by the cluster must appear in the issuer's `keys.json`:
+
+```bash
+# kid of a token the existing cluster issues now
+oc create token default -n default | cut -d. -f1 | base64 -d 2>/dev/null; echo
+
+# kids published by the OIDC provider
+ISSUER=$(oc get authentication cluster -o jsonpath='{.spec.serviceAccountIssuer}')
+curl -s ${ISSUER}/keys.json | jq -r '.keys[].kid'
+```
+
+If the `kid` is not in the list, do not use the key: the new cluster would install, but every STS call would fail with `InvalidIdentityToken`.
 
 To find the OIDC provider ARN, use one of these methods.
 
