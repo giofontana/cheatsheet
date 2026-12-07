@@ -255,6 +255,61 @@ oc get cloudcredential cluster -o jsonpath='{.spec.credentialsMode}{"\n"}'     #
 oc get authentication cluster -o jsonpath='{.spec.serviceAccountIssuer}{"\n"}' # Expected: the ccoctl OIDC URL
 ```
 
+### Test STS
+
+The checks above only confirm the configuration. To confirm that AWS accepts the cluster's tokens, run these checks while logged in to the new cluster.
+
+**Components that call AWS are healthy.** If STS is broken, these usually fail first: the ingress operator can't create its load balancer, and the image registry can't create its S3 bucket.
+
+```bash
+oc get co ingress image-registry machine-api storage   # Expected: all Available, none Degraded
+oc get machines -n openshift-machine-api               # Expected: Running
+oc logs -n openshift-machine-api deploy/machine-api-controllers --all-containers --since=1h \
+  | grep -iE 'InvalidIdentityToken|AccessDenied|WebIdentityErr'                 # Expected: no output
+```
+
+**Credentials secrets use IAM roles.** They must contain `role_arn` and `web_identity_token_file`, not access keys:
+
+```bash
+oc get secret aws-cloud-credentials -n openshift-machine-api \
+  -o jsonpath='{.data.credentials}' | base64 -d
+```
+
+**Assume a role end to end.** This sends AWS the same request an operator sends. `AssumeRoleWithWebIdentity` needs no AWS credentials, so `curl` is enough:
+
+```bash
+ROLE_ARN=$(oc get secret aws-cloud-credentials -n openshift-machine-api \
+  -o jsonpath='{.data.credentials}' | base64 -d | awk -F' = ' '/role_arn/ {print $2}')
+TOKEN=$(oc create token machine-api-controllers -n openshift-machine-api --audience=openshift --duration=10m)
+
+curl -s https://sts.${AWS_REGION}.amazonaws.com/ \
+  --data-urlencode Action=AssumeRoleWithWebIdentity \
+  --data-urlencode Version=2011-06-15 \
+  --data-urlencode RoleArn=${ROLE_ARN} \
+  --data-urlencode RoleSessionName=sts-test \
+  --data-urlencode WebIdentityToken=${TOKEN} \
+  | grep -oE '<(Arn|Expiration|Code|Message)>[^<]*'
+```
+
+If STS works, the output shows the assumed role:
+
+```
+<Arn>arn:aws:sts::<account-id>:assumed-role/<cco-name>-openshift-machine-api-aws-cloud-credentials/sts-test
+<Expiration>...
+```
+
+The response also contains temporary AWS credentials, valid for one hour. The `grep` keeps them out of the output.
+
+As a negative test, repeat the `curl` with a token from another service account, for example `oc create token default -n default --audience=openshift`. It must fail with `AccessDenied`, which shows that the role only trusts its own service account.
+
+If assuming the role fails, the error points to the cause:
+
+| Error | Likely cause |
+|---|---|
+| `InvalidIdentityToken` | The signing key is not in the issuer's `keys.json`, or the issuer URL does not match the OIDC provider |
+| `AccessDenied` | The service account does not match the role's trust policy, or the role belongs to another cluster |
+| Audience error | The token audience is not `openshift`, the client ID registered on the OIDC provider |
+
 ## 5. Clean Up After Destroying the Cluster
 
 Destroying the cluster from ACM does **not** remove the AWS resources created by `ccoctl`. After the cluster is destroyed, remove them.
